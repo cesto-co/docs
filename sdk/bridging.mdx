@@ -170,6 +170,10 @@ into a token account, so for Solana destinations Cesto derives the USDC ATA itse
 it's the user's first transfer, **creates it at mint time** (relayer pays the rent — no SOL
 needed). `quote`'s `ataExists` tells you which case you're in.
 
+On Solana the recipient must be a wallet someone can sign for. A token account, a program,
+or a vault (program-derived) address is refused at `quote` and `initiate` with a `400`,
+before anything is burned, because USDC minted there could never be moved.
+
 ## Bridge, then invest
 
 Once a transfer completes, open the position **with the arrived amount** (`netOut`, not the
@@ -244,6 +248,12 @@ All `quote` fields (recipient is **required** here), plus:
 <ParamField path="externalUserId" type="string">
   Your user reference, stored on the transfer for reconciliation.
 </ParamField>
+<ParamField path="idempotencyKey" type="string">
+  Makes `initiate` safe to send again. The same key, from the same API key, always returns
+  the same transfer and never burns twice. 1 to 255 visible characters. Sent as the
+  `Idempotency-Key` header. When omitted, the SDK uses a new random key, so a repeated call
+  creates a new transfer. See [Safe retries](#safe-retries).
+</ParamField>
 
 Two response shapes, distinguished by `status`:
 
@@ -281,6 +291,36 @@ CCTP message. `waitForTransfer` resolves on `COMPLETED` and rejects with
   transfer; keep polling `getTransfer`.
 </ParamField>
 
+### Safe retries
+
+`initiate` is never retried automatically, because a second call could burn twice. To
+repeat it safely after a timeout or network error, pass your own `idempotencyKey`, one per
+transfer you mean to make (your order id works well), and send the same call again:
+
+```ts
+const params = {
+  sourceChain: 'base',
+  destChain: 'solana',
+  amount: '10000000',
+  recipient: userSolanaWallet,
+  mode: 'fast',
+  sourceAddress: userEvmAddress,
+  idempotencyKey: `deposit-${orderId}`,
+} as const;
+
+let res;
+try {
+  res = await cesto.bridge.initiate(params);
+} catch (err) {
+  if (!(err instanceof Cesto.APIConnectionError)) throw err;
+  res = await cesto.bridge.initiate(params); // same key: the same transfer, no second burn
+}
+```
+
+Reusing a key with different parameters is refused with `409`, code
+`BRIDGE_PARAMS_MISMATCH`. Without a key, look the transfer up with `getTransfer` instead of
+sending again.
+
 ## Transfer lifecycle
 
 ```
@@ -301,8 +341,13 @@ with the `transferId`.
 | Read-only key | `403 PermissionDeniedError` |
 | Burn not indexed by Circle yet | `404` — retry `submitBurn` shortly |
 | Burn doesn't match the transfer | `409 ConflictError`, or `FAILED` if caught at attestation |
-| Same burn attached to another transfer | `409 ConflictError` — nonces are single-use |
+| Same burn attached to another transfer | `409`, code `BRIDGE_BURN_ALREADY_ATTACHED`: nonces are single-use |
 | Unsupported chain key or route | `400` at `quote` / `initiate` |
+| Solana recipient isn't a wallet (a token account, program or vault address) | `400` at `quote` / `initiate`, before anything is burned |
+| Same `idempotencyKey` with different parameters | `409`, code `BRIDGE_PARAMS_MISMATCH` |
+| Managed source wallet: money that just arrived isn't counted yet | `409`, code `BRIDGE_WALLET_SYNCING`: nothing was burned. Retry in a minute with a new key |
+| Managed source wallet: the burn reverted | `409`: no USDC was burned, so you can try again |
+| The transfer's state doesn't allow the call | `409`, code `BRIDGE_TRANSFER_STATE` |
 | Attestation deadline exceeded | transfer `FAILED`, reason in `error` |
 
 ## Security model

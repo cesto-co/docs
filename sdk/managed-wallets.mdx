@@ -170,6 +170,17 @@ routes.
     (no `amount`, no partial close) and **rebalance** migrates the position to the basket's
     latest version. `amount` on open is a **bigint** in input-token base units.
 
+    Each `start` also tells you whether it runs now or waits for a stock market to open:
+
+    ```ts
+    const started = await cesto.open.start({ user, product: 'stable-genius', amount });
+    started.status;            // 'QUEUED' | 'SCHEDULED_FOR_MARKET_OPEN'
+    started.scheduledToOpenAt; // set when it waits: when it runs (ISO 8601)
+    // close.start returns scheduledToCloseAt instead
+    ```
+
+    `status` is absent on older API versions; treat that as queued.
+
     Full reference: [Opening, closing, rebalancing](#opening-closing-rebalancing) on this
     page — the rest of this section applies to the managed flow.
   </Tab>
@@ -215,6 +226,38 @@ with the returned `executionId` — polling is identical in both models.
   is several independent transactions with no atomicity across them. Check `result.status`
   and `result.transactions` before assuming the full amount landed.
 </Warning>
+
+`waitForExecution` also returns early for an execution waiting for its market
+(`SCHEDULED_FOR_MARKET_OPEN`, runs at `nextAttemptAt`) and for one stopped for the Cesto
+team (`needsAttention: true`). See [Execution status](/sdk/positions#execution-status).
+
+### Cancelling a scheduled execution
+
+An execution waiting for its market to open (`SCHEDULED_FOR_MARKET_OPEN`) can be cancelled.
+The money it set aside goes back to the wallet and the execution ends `CANCELLED`. Only the
+API key that started it can cancel it.
+
+```ts
+// A managed user: your key is enough.
+await cesto.positions.cancelExecution({ executionId, user: user.solanaAddress });
+
+// A wallet user (Cesto account holder): they sign a challenge first.
+const challenge = await cesto.positions.createCancelChallenge({ executionId, wallet });
+const signature = await wallet.signMessage(challenge.message); // base58
+await cesto.positions.cancelExecution({
+  executionId,
+  user: wallet,
+  consent: { challengeToken: challenge.challengeToken, signature },
+});
+```
+
+`cancelExecution` answers the execution as it is now; the cancel finishes in the
+background, so poll `getExecution` for `CANCELLED`. Once buying or selling has started it
+can't be cancelled (`409`, code `SDK_EXECUTION_NOT_CANCELLABLE`). It needs a write-scoped
+key and is never retried automatically.
+
+Wallet-signed (BYOW) executions never wait for a market, so there is nothing to cancel:
+`prepare` refuses while the market is closed instead.
 
 ## Withdrawing
 
@@ -278,10 +321,15 @@ managed model:
 | `users.get` faster than 60/min | `429 RateLimitError` |
 | `users.get` for a wallet that isn't your key's user | `404 NotFoundError` |
 | `*.start` (no `consent`) for a user that isn't your key's | `404`, code `MANAGED_USER_NOT_FOUND` |
-| Managed wallet has insufficient USDC | execution leg fails → `FAILED` / `PARTIALLY_COMPLETED` |
-| Another execution in flight for this user + product | conflict — wait for the running execution to finish |
+| Managed wallet has insufficient USDC | `400`, code `DEFI_3004`, at `open.start` |
+| Another execution in flight for this user + product | `409`, code `WORKFLOW_9010`: wait for it to finish |
+| An earlier execution is waiting for the Cesto team | `409`, code `SDK_EXECUTION_NEEDS_SUPPORT`: retrying won't help until the team settles it |
+| Basket closed to new investments, or position needs a rebalance first | `409`, code `API_7016` |
+| `*.start` didn't answer in time | `503`, code `SDK_EXECUTION_PENDING`: don't send again. Poll the `executionId` the error carries, or read `getHoldings` when it has none |
+| Cancelling after trading started | `409`, code `SDK_EXECUTION_NOT_CANCELLABLE` |
 
-See [Errors & Retries](/sdk/errors) for the typed error hierarchy and retry behavior.
+See [Errors & Retries](/sdk/errors) for the typed error hierarchy, retry behavior and
+[every error code](/sdk/errors#error-codes).
 
 ## Rate limits
 

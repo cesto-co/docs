@@ -114,7 +114,8 @@
               "sdk/bridging",
               "sdk/browser-client",
               "sdk/errors",
-              "sdk/examples"
+              "sdk/examples",
+              "sdk/changelog"
             ]
           }
         ]

@@ -59,9 +59,14 @@ The route differs; the resulting allocation does not.
     ```
 
     <Note>
-      `prepare` returns a **`done`** flag. When `done` is `true` the position is already on
-      the latest version — there is nothing to migrate. `transactions` is empty and
-      `executionId` may be `null`. This is **not an error**: just stop.
+      `prepare` returns a **`done`** flag. When `done` is `true` the position is up to date
+      and there is nothing to sign: `transactions` is empty and `executionId` is `null`.
+      This is **not an error**: just stop. It happens in two cases:
+
+      - The position is on the latest version and on its weights.
+      - A new version holds the same tokens at the same weights (for example, only its
+        minimum changed). Nothing needs trading, so the position moves to the new version
+        right away and the rebalance offer goes away.
     </Note>
 
     <Warning>
@@ -160,10 +165,24 @@ The route differs; the resulting allocation does not.
       Basket to rebalance — product id or slug.
     </ParamField>
 
-    Returns `{ done, executionId, transactions, expiresAt }`. When `done` is `true` the
-    position is already on the latest version: `transactions` is empty and `executionId`
-    may be `null` — stop, it's not an error. Otherwise the whole migration is **one**
-    `executionId`, submitted in a single batch.
+    Returns `{ done, executionId, transactions, expiresAt, fee? }`. When `done` is `true`
+    the position is up to date: `transactions` is empty and `executionId` is `null`. Stop,
+    it's not an error. Otherwise the whole rebalance is **one** `executionId`, submitted in
+    a single batch.
+
+    `prepare` plans two kinds of rebalance:
+
+    - **To a newer version**, when the basket published one.
+    - **Back to the weights**, when the position is already on the latest version but has
+      drifted (a token grew, or an earlier buy didn't land). A drift fix that only repairs
+      Cesto's own gaps is free; otherwise the rebalance rate applies.
+
+    `fee` is Cesto's rebalance fee, present when one is charged. It's charged on the USDC
+    the sales return and paid in USDC, inside each pool sale or as a small transfer after
+    it. See [Fees in a prepared execution](/sdk/fees#fees-in-a-prepared-execution).
+
+    A wallet-signed rebalance never adds cash from the wallet: it only moves what the
+    position already holds.
 
     ### Submit & status
 
@@ -178,11 +197,13 @@ The route differs; the resulting allocation does not.
     | Situation | What you get |
     | --- | --- |
     | Read-only key on `prepare` | `403 PermissionDeniedError` |
-    | Nothing to rebalance (already on latest version, or no position) | `prepare` returns `done: true` (not an error) |
+    | Position is up to date | `prepare` returns `done: true` (not an error) |
+    | No position in this basket | `404`, code `API_7003` |
+    | A token can't be traded now (market closed, nobody quoting) | `409`, code `SDK_REBALANCE_UNAVAILABLE`, naming the token and when its market opens |
     | Prepared txs older than ~60s / already submitted / replaced | `409 ConflictError` at submit → re-`prepare` |
     | Submitted tx bytes altered vs prepared | `400` — only signatures may be added |
     | Signed by a different wallet than prepared for | `400` — the wallet's signature must verify |
-    | Another open/close/rebalance in flight for this wallet + product | conflict at prepare/submit |
+    | Another open/close/rebalance in flight for this wallet + product | `409`, code `WORKFLOW_9010` |
     | `submit` timed out client-side | do **not** re-send; poll `getExecution`, then `prepare` again |
   </Tab>
 </Tabs>
@@ -231,7 +252,12 @@ const { executionId } = await cesto.rebalance.start({
 Like the [open version](/sdk/open-position#existing-cesto-users), it resolves as soon as the
 job is **queued** and is **never retried automatically**. Unlike `prepare`, it is **not**
 limited to swap-only baskets — this path runs the same machinery as the Cesto app, so
-prediction and perps baskets rebalance here too.
+prediction baskets rebalance here too. Baskets with perp legs are not offered through the
+SDK.
+
+`start` answers `{ executionId, status, scheduledToOpenAt? }`. `status` is
+`SCHEDULED_FOR_MARKET_OPEN` when a token's market is closed; the rebalance then runs at
+`scheduledToOpenAt`.
 
 ## Previewing a rebalance
 
@@ -252,9 +278,20 @@ if (availability.available && availability.eligible) {
 ```
 
 When `available` is `false`, `reason` explains why (e.g. `no_positions`, `no_newer_version`,
-`rebalance_in_progress`). When `eligible` is `false`, `eligibilityErrors` lists the blockers
-(and `ineligibleReason` is populated when the invested amount is below the new version's
-minimum).
+`rebalance_in_progress`). When the rebalance can't be planned (for example, a token's share
+would be below its smallest trade), `eligibilityErrors` lists why. `ineligibleReason` adds
+the new version's minimum (`BELOW_NEW_MINIMUM`) when the position is also worth less than
+it, so you can suggest closing or adding money after the move.
+
+`scheduledFor` is set when a trade has to wait for its market to open: the time the
+rebalance can run from. It is absent when it can run now. Availability is readable while a
+market is closed.
+
+<Note>
+  A new version's minimum applies to new money, not to moving money already in. A position
+  worth less than the new minimum can still rebalance. Afterwards, adding money to it only
+  has to cover each token's smallest buy.
+</Note>
 
 ### `rebalance.getAvailability(params)`
 
@@ -312,10 +349,12 @@ self-custody and do **not** appear in `positions.list`.
 ## Constraints
 
 - **Swap-only baskets.** No prediction markets, lending, or perps.
-- **Needs a position on an older version** and a **newer version published** for the basket —
-  otherwise `getAvailability` returns `available: false` and (BYOW) `prepare` returns
-  `done: true`.
-- **One in-flight execution** per wallet + product.
+- **Needs a position.** Without one, `getAvailability` returns `available: false` and (BYOW)
+  `prepare` answers `404`, code `API_7003`.
+- **Rebalance before adding money.** While a newer version is out, adding money to the
+  position is refused (`OPERATION_REBALANCE_FIRST` on BYOW, `API_7016` on the managed
+  path). Rebalance first, then open.
+- **One in-flight execution** per wallet + product (`409`, code `WORKFLOW_9010`).
 - **Gas sponsored** — Cesto pays network gas + ATA rent; the wallet needs no SOL (unless the
   deployment runs without a sponsor).
 

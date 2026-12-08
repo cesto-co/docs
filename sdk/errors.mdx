@@ -47,6 +47,50 @@ try {
 Every `APIError` carries `status`, `code`, `requestId`, and `details` from the API, useful
 when reporting an issue.
 
+## Error codes
+
+Branch on `err.code` rather than the message: messages are written for people and may
+change, codes don't. The message still carries the detail worth showing, such as the
+minimum or how much to deposit.
+
+### Trading
+
+| Code | What happened | What to do |
+| --- | --- | --- |
+| `409 WORKFLOW_9010` | Another execution is running for this wallet and basket | Wait for it to finish, then try again |
+| `409 SDK_EXECUTION_NEEDS_SUPPORT` | An earlier execution on this position is waiting for the Cesto team | Tell the user support is on it. Retrying won't help until the team settles it |
+| `409 OPERATION_OPEN_NEEDS_CASH` | The wallet doesn't hold enough USDC for this open | Show the message (it says how much to deposit) |
+| `409 OPERATION_REBALANCE_FIRST` | Wallet-signed open: the position is on an older basket version | [Rebalance](/sdk/rebalance-position), then add money |
+| `409 API_7016` | Server-signed: the basket isn't taking new investments, the position must be rebalanced first, or it is self-custody and must be closed or rebalanced with signed transactions | Show the message |
+| `409 SDK_OPEN_UNAVAILABLE` | A token can't be bought now (market closed, nobody quoting) | Prepare again later. The message names the token and, when known, when its market opens |
+| `409 SDK_CLOSE_UNAVAILABLE` | A token can't be sold now | Same as above |
+| `409 SDK_REBALANCE_UNAVAILABLE` | A token can't be traded now | Same as above |
+| `409 SDK_ROUTE_UNAVAILABLE` | No route this flow supports, or the swap was refused by its own checks | Show the reason |
+| `409 SDK_WALLET_NEEDS_SOL` | Only when gas sponsorship is off: the wallet's SOL outside its baskets can't pay the fees and account rent | Add SOL to the wallet and prepare again |
+| `409 SDK_FEE_EXECUTION_UNAVAILABLE` | The fee configured for your API key can't be run | Contact Cesto |
+| `409 SDK_OWED_FEE_CHANGED` | At submit: an earlier fee this plan was paying changed since prepare | Prepare again |
+| `409 SDK_EXECUTION_NOT_CANCELLABLE` | `cancelExecution` after buying or selling started | Nothing to do; let it finish |
+| `400 WORKFLOW_9003` | The plan can't be built: amount below the minimum, invalid allocation | Show the message |
+| `404 API_7003` | Basket not found, or no position to close or rebalance for this wallet | Check the slug and `getHoldings` |
+| `503 SDK_EXECUTION_PENDING` | A server-signed command didn't answer in time | Don't send it again. Poll the `executionId` the error carries, or read `getHoldings` when it has none |
+| `503 SDK_EXECUTION_UNAVAILABLE` | The execution service is unavailable | Retry after `Retry-After` |
+| `503 RATE_LIMIT_UNAVAILABLE` | The rate limiter is down | Retry later. Closes still go through |
+
+### Bridging
+
+| Code | What happened | What to do |
+| --- | --- | --- |
+| `409 BRIDGE_WALLET_SYNCING` | Money that just reached the wallet isn't counted yet. Nothing was burned | Try again in a minute with a new idempotency key |
+| `409 BRIDGE_PARAMS_MISMATCH` | The idempotency key was already used with different parameters | Use a new key for a new transfer |
+| `409 BRIDGE_BURN_ALREADY_ATTACHED` | This burn already belongs to another transfer | Burns are single-use |
+| `409 BRIDGE_TRANSFER_STATE` | The transfer's state doesn't allow this call | Read it with `getTransfer` |
+
+<Note>
+  A `409` means "not now" or "not like this", and retrying the same request won't change it.
+  The SDK does not retry `409`s. Busy (`WORKFLOW_9010`) and needs-support used to be `429`,
+  which the SDK retried as rate limits; see the [changelog](/sdk/changelog).
+</Note>
+
 ## Automatic retries
 
 Transient failures (408, 429, 5xx, connection errors, and timeouts) are retried automatically with
@@ -57,8 +101,9 @@ exponential backoff and jitter, honoring the `Retry-After` header. Tune with `ma
   A handful of non-idempotent methods are **never retried automatically**, regardless of
   `maxRetries`: [`positions.submit`](/sdk/open-position) (a submit that
   timed out client-side may still have been accepted — poll `getExecution` instead of
-  re-sending), the consent-path `open.start` / `close.start` / `rebalance.start`, and
-  `bridge.submitBurn` / `bridge.initiate`.
+  re-sending), the consent-path `open.start` / `close.start` / `rebalance.start`,
+  `positions.cancelExecution`, and `bridge.submitBurn` / `bridge.initiate`. To repeat an
+  `initiate` safely, pass the same [`idempotencyKey`](/sdk/bridging#safe-retries).
 </Note>
 
 ## Timeouts & cancellation

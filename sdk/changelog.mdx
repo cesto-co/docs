@@ -1,0 +1,141 @@
+---
+title: "Changelog"
+icon: "clock-rotate-left"
+description: "What changed in the Cesto API and @cesto/sdk, and what you need to do about it."
+---
+
+Changes to the Server SDK and the API behind it. Each entry says what changed and whether
+you need to do anything. Status codes that changed are listed first, because they can break
+existing error handling.
+
+# 0.7.0
+
+`@cesto/sdk` 0.7.0 and the API changes that ship with it. Update the SDK with
+`pnpm add @cesto/sdk@0.7.0`, and check your error handling first: some status codes changed.
+
+## Check your error handling
+
+These answers changed status or code. If you branch on `status` or `code`, update those
+branches.
+
+| Situation | Before | Now |
+| --- | --- | --- |
+| Another execution is running for this wallet and basket | `429` | `409 WORKFLOW_9010` |
+| An earlier execution is waiting for the Cesto team | `429` | `409 SDK_EXECUTION_NEEDS_SUPPORT` |
+| The fee configured for your key can't be run | `503` | `409 SDK_FEE_EXECUTION_UNAVAILABLE` |
+| A swap is refused by its own checks | `503` | `409 SDK_ROUTE_UNAVAILABLE`, with the reason |
+| Investing in a basket that is closed to new money | `404` "Product not found" | `409 API_7016` "This basket is not taking new investments." |
+| Server-signed close or rebalance of a self-custody position | `400` | `409 API_7016`, telling you to prepare, sign and submit |
+| Execution service unavailable | `500` | `503 SDK_EXECUTION_UNAVAILABLE`, with `Retry-After` |
+| A managed bridge burn reverted | `500` | `409`, "No USDC was burned; you can try again" |
+| Wallet-signed open on a closed market | `400 WORKFLOW_9003` "Its market is closed now." | `409 SDK_OPEN_UNAVAILABLE`, naming the token and when it opens |
+| `rebalance.prepare` for a wallet with no position | `200` with `done: true` | `404 API_7003` |
+
+The SDK used to retry the old `429` answers as rate limits, three times. The new `409`
+answers are final, so the SDK no longer retries them. Wait for the running execution to
+finish, then try again.
+
+## New error codes
+
+| Code | When |
+| --- | --- |
+| `409 OPERATION_OPEN_NEEDS_CASH` | `open.prepare`: the wallet doesn't hold enough USDC. The message says how much to deposit. Nothing is built. |
+| `409 OPERATION_REBALANCE_FIRST` | `open.prepare`: the wallet holds the basket on an older version. Rebalance first, then add money. |
+| `409 SDK_OPEN_UNAVAILABLE` | `open.prepare`: a token can't be bought now (market closed, nobody quoting). Names the token and, when known, when its market opens. |
+| `409 SDK_CLOSE_UNAVAILABLE` | `close.prepare`: a token can't be sold now. Same shape as above. |
+| `409 SDK_REBALANCE_UNAVAILABLE` | `rebalance.prepare`: a token can't be traded now. Same shape as above. |
+| `409 SDK_WALLET_NEEDS_SOL` | Only when gas sponsorship is off: the wallet's SOL outside its baskets doesn't cover the fees and account rent. Add SOL and prepare again. |
+| `409 SDK_OWED_FEE_CHANGED` | `positions.submit`: an earlier fee this plan was also paying changed between prepare and submit. Prepare again. |
+| `409 SDK_EXECUTION_NOT_CANCELLABLE` | `positions.cancelExecution`: buying or selling has already started. |
+| `503 SDK_EXECUTION_PENDING` | A server-signed command took too long to answer. Don't send it again: poll the `executionId` the error carries, when it has one. |
+| `503 RATE_LIMIT_UNAVAILABLE` | The rate limiter is down. Reads and new trades are refused; closes still go through. |
+| `409 BRIDGE_WALLET_SYNCING` | `bridge.initiate`: money that just reached the wallet isn't counted yet. Try again in a minute with a new idempotency key. |
+| `409 BRIDGE_PARAMS_MISMATCH` | `bridge.initiate`: the idempotency key was already used with different parameters. |
+| `409 BRIDGE_BURN_ALREADY_ATTACHED` | `bridge.submitBurn`: this burn already belongs to another transfer. |
+| `409 BRIDGE_TRANSFER_STATE` | The transfer is in a state that doesn't allow this call. |
+
+See [Errors & Retries](/sdk/errors#error-codes) for the full list.
+
+## New
+
+- **Fee in the prepare answer.** `open.prepare`, `close.prepare` and `rebalance.prepare`
+  return an optional `fee`: the rate, the token, Cesto's fee wallet, and whether it's taken
+  inside the swaps or sent as separate transfers (with exact amounts). Show it before the
+  person signs. See [Fees](/sdk/fees#fees-in-a-prepared-execution).
+- **Close and rebalance fees in `fees.get`.** New optional `closeFee` and `rebalanceFee`.
+- **Cancel a scheduled execution.** `positions.createCancelChallenge` and
+  `positions.cancelExecution` cancel an execution that is waiting for its market to open.
+  The money it set aside goes back to the wallet. See
+  [Managed Wallets](/sdk/managed-wallets#cancelling-a-scheduled-execution).
+- **Scheduled status.** A new execution status, `SCHEDULED_FOR_MARKET_OPEN`, for work
+  waiting for a stock market to open. `nextAttemptAt` says when it runs.
+- **`start` says when it runs.** Managed `open.start`, `close.start` and `rebalance.start`
+  now return `status` (`QUEUED` or `SCHEDULED_FOR_MARKET_OPEN`) plus `scheduledToOpenAt` or
+  `scheduledToCloseAt`. Before, the managed answer was `{ executionId }` only. The fields
+  are optional, so old code keeps working.
+- **`needsAttention` on executions.** An execution stopped for the Cesto team to check now
+  reads `needsAttention: true`. Its status stays `PROCESSING` so older code isn't confused.
+  `waitForExecution` returns as soon as it sees it.
+- **Safe bridge retries.** `bridge.initiate` takes an `idempotencyKey` (sent as the
+  `Idempotency-Key` header). The same key always returns the same transfer and never burns
+  twice. See [Bridging](/sdk/bridging#safe-retries).
+- **Rebalance timing.** `rebalance.getAvailability` returns `scheduledFor` when a trade has
+  to wait for its market.
+
+## Changed
+
+- **One minimum everywhere.** `products.get` (`minimumInvestment`), `fees.get`
+  (`open.minRequiredInput`) and `open.prepare` now use the same minimum as the Cesto app:
+  the basket's minimum, raised to what each token needs. It can be higher than before. The
+  refusal names it, for example "The smallest investment in this basket is 75 USDC."
+- **`open.prepare` checks the wallet first.** A wallet without enough USDC is refused at
+  prepare with `OPERATION_OPEN_NEEDS_CASH`. Before, the swaps failed after signing.
+- **No mixed versions.** `open.prepare` refuses to add money to a position on an older
+  version with `OPERATION_REBALANCE_FIRST`. Rebalance first. A closed position can be
+  opened again on the latest version as usual.
+- **`rebalance.prepare` fixes drift.** A position already on the latest version that drifted
+  from its weights now gets a plan that moves it back, instead of `done: true`.
+- **`done: true` from `rebalance.prepare` now always means the position is up to date.** When
+  a new version holds the same tokens at the same weights (only its minimum changed, for
+  example), there is nothing to trade. The position moves to the new version and the offer
+  goes away. Before, the offer stayed for good and adding money was refused until the
+  position was closed.
+- **Wallet-signed close and rebalance pay Cesto's fee.** A close pays the close rate on the
+  USDC its sales return; a rebalance pays the rebalance rate on what its sales return. The
+  fee is taken inside each pool swap, or sent as one small transfer after each sale. Either
+  way it's in `fee` on the prepare answer.
+- **A fee that didn't land is collected later.** If a fee transfer fails, the wallet's next
+  wallet-signed open, close or rebalance includes one extra transfer for it, only when the
+  wallet's cash covers it. It shows up as one more transaction to sign.
+- **`positions.list` shows scheduled opens.** An open waiting for its market shows
+  `displayStatus: 'Scheduled'` with `scheduledToOpenAt`. A new basket's waiting open gets
+  its own row with `totalInvested: '0'`. A waiting close shows `scheduledToCloseAt`.
+- **`totalInvested` matches the position total.** Investment rows now count what reached
+  the tokens, with Cesto's fee and price impact taken out. The numbers are a little lower.
+- **Ondo limits.** `maxBuyUsd` and `maxNotionalValue` now show the 90% of Ondo's session cap
+  that a buy may actually use. The numbers are lower.
+- **Perp baskets are not offered through the SDK.** Baskets with perp legs are left out of
+  `products.list`, and `products.get` answers `404`.
+
+## Fixed
+
+- A bridge to a Solana address that isn't a wallet (a token account, program or vault
+  address) is refused at `quote` and `initiate`, before any USDC is burned. Before, the USDC
+  was burned and the mint failed.
+- A burn that Solana always refuses no longer retries forever with the USDC held. The
+  transfer fails and the USDC is released.
+- A fast bridge is no longer marked `FAILED` after 3 minutes while Circle is still working.
+- A burn that Circle indexes slowly is still tracked.
+- A close works for a basket that was switched off or a region that is blocked.
+- A token too small to sell no longer blocks a wallet-signed close. It stays in the wallet.
+- A close sells only what the wallet still holds. Tokens the person sold or moved outside
+  Cesto are skipped, and their own extra tokens are never sold.
+- `positions.list` shows only the wallet you asked for.
+- A partner sees only positions its own API keys opened.
+- An open right after a deposit waits for the deposit to be counted.
+- `submit` refuses transactions that are about to expire, instead of failing on chain.
+- One bad signature no longer voids the whole batch. Sign again and resubmit.
+- A signed transaction that never gets sent stops on its own and gives its USDC back.
+- Error messages keep their detail (the minimum, what to deposit) and are worded for the
+  action. A rebalance is no longer told "nothing to close".
+- Random `502` answers from the load balancer are gone.

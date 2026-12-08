@@ -171,7 +171,27 @@ the user's key.
       wire.
     </ParamField>
 
-    Returns `{ executionId, transactions, expiresAt }`.
+    Returns `{ executionId, transactions, expiresAt, fee? }`. `fee` is Cesto's fee for this
+    open, present when one is charged: see
+    [Fees in a prepared execution](/sdk/fees#fees-in-a-prepared-execution).
+
+    #### What prepare checks first
+
+    `prepare` refuses before building anything when the open can't succeed, so the user is
+    never asked to sign transactions that would fail:
+
+    | Check | Refusal |
+    | --- | --- |
+    | `amount` is below the basket's minimum (the same minimum `products.get` shows) | `400 WORKFLOW_9003`, naming the minimum |
+    | The wallet doesn't hold enough USDC | `409 OPERATION_OPEN_NEEDS_CASH`, saying how much to deposit |
+    | The wallet holds this basket on an older version | `409 OPERATION_REBALANCE_FIRST`: [rebalance](/sdk/rebalance-position) first |
+    | A token can't be bought now (market closed, nobody quoting) | `409 SDK_OPEN_UNAVAILABLE`, naming the token and when its market opens |
+    | Another execution is running for this wallet and basket | `409 WORKFLOW_9010` |
+    | Gas sponsorship is off and the wallet's free SOL can't pay fees and rent | `409 SDK_WALLET_NEEDS_SOL` |
+
+    A signed plan can't wait for a market to open. To open a stock basket while its market
+    is closed, prepare again once it opens, or use the server-signed
+    [managed flow](/sdk/managed-wallets), which waits for the market by itself.
 
     ### `positions.submit(params)`
 
@@ -195,6 +215,18 @@ the user's key.
     `waitForExecution` polls it until a terminal status and throws a `CestoError` on
     timeout (the execution keeps running server-side). These are shared with the managed
     flow — managed executions poll through the same methods.
+
+    `waitForExecution` also returns early, before a terminal status, in two cases:
+
+    - **`status: 'SCHEDULED_FOR_MARKET_OPEN'`**: the execution is waiting for a stock market
+      to open (managed and consent flows only). It is not done. It runs at `nextAttemptAt`,
+      so poll `getExecution` after then.
+    - **`needsAttention: true`**: the execution stopped for the Cesto team to check. Its
+      status stays `PROCESSING`. Nothing more happens by itself and the money it set aside
+      stays put until the team settles it. Tell the user support is on it.
+
+    A `PARTIALLY_COMPLETED` execution with `nextAttemptAt` set is still being retried by
+    Cesto, so `waitForExecution` keeps polling it.
 
     <Warning>
       They are scoped to the **issuing API key**, which covers everything on this page and
@@ -355,16 +387,30 @@ are self-custody and do **not** appear in `positions.list`.
 | BYOW: submitted tx bytes altered vs prepared | `400` — only signatures may be added |
 | BYOW: signed by a different wallet than prepared for | `400` — the wallet's signature must verify |
 | Managed: `user` isn't one of your key's provisioned users | `404`, code `MANAGED_USER_NOT_FOUND` |
-| Open while a close is in flight for this wallet + product | `403 PermissionDeniedError`, code `FORBIDDEN_OPERATION` |
-| Wallet has insufficient input-token (USDC) balance | leg fails at landing → `FAILED` / `PARTIALLY_COMPLETED` |
+| Another execution (open, close or rebalance) is running for this wallet + product | `409`, code `WORKFLOW_9010` |
+| An earlier execution on this position is waiting for the Cesto team | `409`, code `SDK_EXECUTION_NEEDS_SUPPORT` |
+| BYOW: wallet doesn't hold enough USDC | `409`, code `OPERATION_OPEN_NEEDS_CASH`, at prepare |
+| Managed: wallet doesn't hold enough USDC | `400`, code `DEFI_3004` |
+| BYOW: position is on an older basket version | `409`, code `OPERATION_REBALANCE_FIRST` → rebalance first |
+| Managed: position is on an older basket version | `409`, code `API_7016` → rebalance first |
+| Basket is closed to new investments | `409`, code `API_7016` |
+| BYOW: a token's market is closed | `409`, code `SDK_OPEN_UNAVAILABLE` |
 | `submit` timed out client-side | do **not** re-send; poll `getExecution` |
+
+All codes: [Errors & Retries](/sdk/errors#error-codes).
 
 ## Constraints
 
 - **Swap-only baskets** (one or more tokens). No prediction markets, lending, or perps.
-- **Open during close is gated** — opening while a close is in flight for the same
-  wallet + product is rejected with `403`, code `FORBIDDEN_OPERATION`. Concurrent opens
-  are otherwise not limited.
+  Baskets with perp legs are not offered through the SDK at all.
+- **One execution at a time** per wallet + product. Starting another open, close or
+  rebalance while one runs is refused with `409`, code `WORKFLOW_9010`.
+- **One version per position.** Adding money to a position on an older basket version is
+  refused until the position is [rebalanced](/sdk/rebalance-position). A fully closed
+  position opens again on the latest version as usual.
+- **Minimum.** A new open must meet the basket's minimum, the same number `products.get`
+  shows as `minimumInvestment`. Adding money to a position already on the latest version
+  only has to cover each token's smallest buy.
 - **Gas sponsored** — Cesto pays network gas + ATA rent; the wallet needs only the input
   token (USDC), no SOL (unless the deployment runs without a sponsor).
 
