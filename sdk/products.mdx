@@ -41,7 +41,16 @@ const product = await cesto.products.get({ slug: 'my-basket-slug' });
 product.id;          // product id
 product.versionId;   // current version id
 product.definition;  // the basket's workflow definition
+product.minimumInvestment; // smallest open, in input-token base units
 ```
+
+`minimumInvestment` is the smallest amount a new open accepts: the basket's own minimum,
+raised to what each token needs (a token with a small share needs a bigger total to reach
+its smallest buy). It's the same number `fees.get` returns as `open.minRequiredInput` and
+`open.prepare` enforces, so show this one.
+
+Baskets with perp legs are not offered through the SDK: they're left out of `list`, and
+`get` answers `404`.
 
 ### Include the backtested chart
 

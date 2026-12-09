@@ -105,7 +105,17 @@ who signs.
       Basket to close — product id or slug.
     </ParamField>
 
-    Returns `{ executionId, transactions, expiresAt }`.
+    Returns `{ executionId, transactions, expiresAt, fee? }`. `fee` is Cesto's close fee,
+    present when one is charged. It is taken inside each pool sale, or sent as one small
+    USDC transfer after each sale, and never blocks the close. See
+    [Fees in a prepared execution](/sdk/fees#fees-in-a-prepared-execution).
+
+    | Refusal | When |
+    | --- | --- |
+    | `404`, code `API_7003` | The wallet has no position in this basket |
+    | `409`, code `SDK_CLOSE_UNAVAILABLE` | A token can't be sold now (market closed, nobody quoting). The message names the token and when its market opens. A signed close sells every token or none, so nothing is prepared |
+    | `409`, code `WORKFLOW_9010` | Another execution is running for this wallet and basket |
+    | `409`, code `SDK_WALLET_NEEDS_SOL` | Only when gas sponsorship is off: the wallet's free SOL can't pay the fees |
 
     `positions.submit`, `getExecution`, and `waitForExecution` are shared with the open
     flow — see the [method reference](/sdk/open-position) there.
@@ -168,10 +178,32 @@ semantics, the common-error table, and the security model are identical to openi
 [Open a Position](/sdk/open-position#execution-results). Two close-specific notes:
 
 - A wallet with **no holdings** of the basket has nothing to sell — check
-  `positions.getHoldings(...).hasPosition` before preparing a close.
+  `positions.getHoldings(...).hasPosition` before preparing a close. `close.prepare`
+  answers `404`, code `API_7003`, when there is no position.
 - A `PARTIALLY_COMPLETED` close means some legs sold and some didn't; the remaining
   holdings are still in the wallet and a fresh close (`close.start` or `close.prepare`)
   will target exactly what's left.
+
+## When the wallet changed outside Cesto
+
+A close sells what the position holds **and** the wallet still has, never more:
+
+- **The user sold or moved some tokens themselves.** The close sells what is left and skips
+  what's gone. It still completes.
+- **The user bought extra basket tokens themselves.** Those are theirs, not the position's.
+  The close sells only the position's amount and leaves the rest in the wallet.
+- **A token is too small to sell** on any exchange. It stays in the wallet and is no longer
+  counted in the position, so it never blocks the close.
+
+`getHoldings` may show a token the user already sold for up to about ten minutes, until
+Cesto's next wallet check catches up. A close prepared in that window is still correct.
+
+## Closing is always allowed
+
+A close works even when nothing else does: for a basket that was switched off, for a
+region where investing is blocked, and for a position on an older basket version. Only a
+market that can't trade the tokens right now stops a wallet-signed close
+(`SDK_CLOSE_UNAVAILABLE`); the managed close waits for the market instead.
 
 ## Rebalancing
 

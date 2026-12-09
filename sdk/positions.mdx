@@ -39,11 +39,31 @@ const { positions, pendingClosePositions } = await cesto.positions.list({
   opened via the SDK are self-custody and do **not** appear here — use `getHoldings` below.
 </Note>
 
+Only the wallet you ask for is returned, and only positions your own API keys started.
+
+### Scheduled opens and closes
+
+An open waiting for a stock market to open shows up right away:
+
+- Its investment row reads `displayStatus: 'Scheduled'` and
+  `executionStatus: 'SCHEDULED_FOR_MARKET_OPEN'`, with `scheduledToOpenAt` set.
+- A new basket's waiting open gets its own position with `aggregatedData: null` and
+  `totalInvested: '0'`, because nothing has been bought yet.
+- A close waiting for its market has `scheduledToCloseAt` set.
+
+The times are set only while the work is waiting.
+
+### Invested amounts
+
+An investment row's `totalInvested` and `totalInvestedUsd` count what reached the tokens,
+with Cesto's fee and price impact taken out. They add up to the position's total.
+
 ## Position by product (SDK positions)
 
-`cesto.positions.getHoldings` returns the wallet's **live position in one basket**, read
-from on-chain balances of the basket's constituent tokens — exactly what a
-[close](/sdk/close-position) would sell. Works with a read-only key.
+`cesto.positions.getHoldings` returns the wallet's **live position in one basket**: the
+basket tokens Cesto has recorded for this wallet, valued at current prices. A
+[close](/sdk/close-position) sells these, capped at what the wallet still holds. Works
+with a read-only key.
 
 ```ts
 const position = await cesto.positions.getHoldings({
@@ -51,7 +71,7 @@ const position = await cesto.positions.getHoldings({
   product: 'stable-genius',
 });
 
-position.hasPosition;   // true when the wallet holds any of the basket's tokens
+position.hasPosition;   // true when the wallet has an open position in this basket
 position.totalValueUsd; // 101.2
 position.holdings;      // [{ mint, symbol, name, amount /* base units */, decimals, priceUsd, valueUsd }]
 position.lastExecution; // { executionId, type, status, startedAt, completedAt } | null
@@ -65,18 +85,52 @@ position.lastExecution; // { executionId, type, status, startedAt, completedAt }
 </ParamField>
 
 <ResponseField name="holdings" type="Holding[]">
-  The wallet's live balances of the basket's constituent tokens, with USD prices and values.
+  The position's basket tokens, with USD prices and values.
 </ResponseField>
 <ResponseField name="totalValueUsd" type="number">
   Total USD value of the holdings.
 </ResponseField>
 <ResponseField name="hasPosition" type="boolean">
-  True when the wallet holds any of the basket's tokens (i.e. a close would sell something).
+  True when the wallet has an open position in this basket (a close would sell something).
 </ResponseField>
 <ResponseField name="lastExecution" type="object | null">
   The most recent SDK open/close execution for this wallet + product, **scoped to your API
   key** — one partner never sees another partner's activity for the same wallet.
 </ResponseField>
+
+<Note>
+  `getHoldings` reads Cesto's books, which follow the wallet. If the user sells or moves a
+  basket token outside Cesto, the holding can show the old amount for up to about ten
+  minutes, until Cesto's next wallet check catches up. Tokens the user buys themselves are
+  not counted in the position.
+</Note>
+
+## Execution status
+
+`positions.getExecution(executionId)` reads one execution; `waitForExecution` polls it.
+
+| `status` | Meaning | Done? |
+| --- | --- | --- |
+| `QUEUED` | Accepted, not started yet | No |
+| `SCHEDULED_FOR_MARKET_OPEN` | Waiting for a stock market to open. Runs at `nextAttemptAt` | No, but `waitForExecution` returns it |
+| `PROCESSING` | Running | No |
+| `COMPLETED` | Every leg landed | Yes |
+| `PARTIALLY_COMPLETED` | Some legs landed. Still retrying while `nextAttemptAt` is set | Yes, once `nextAttemptAt` is empty |
+| `FAILED` | Nothing landed | Yes |
+| `CANCELLED` | Cancelled before it started trading | Yes |
+
+<ResponseField name="needsAttention" type="boolean">
+  `true` when the execution stopped for the Cesto team to check. The status stays
+  `PROCESSING`. Nothing happens by itself until the team settles it, and the money it set
+  aside stays put. `waitForExecution` returns as soon as it sees this; tell the user
+  support is on it. Absent otherwise.
+</ResponseField>
+<ResponseField name="nextAttemptAt" type="string | null">
+  When Cesto next works on this execution (ISO 8601), or `null` when nothing is scheduled.
+</ResponseField>
+
+To cancel an execution waiting for its market, see
+[Cancelling a scheduled execution](/sdk/managed-wallets#cancelling-a-scheduled-execution).
 
 ## Opening and closing
 
